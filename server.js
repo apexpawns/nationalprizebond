@@ -465,4 +465,4 @@ app.use((err, req, res, next) => {
   res.status(500).json({ ok: false, error: err.message || 'Something went wrong.' });
 });
 
-app.listen(PORT, () => console.log(`[national-prize-bond] listening on http://localhost:${PORT}`));
+module.exports = app;
