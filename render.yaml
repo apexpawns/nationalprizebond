@@ -1,0 +1,17 @@
+# Render.com one-click deploy config for National Prize Bond.
+# Render auto-detects this file when you connect your GitHub repo.
+services:
+  - type: web
+    name: national-prize-bond
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TRUST_PROXY
+        value: "1"
