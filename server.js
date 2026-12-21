@@ -1,8 +1,8 @@
 // National Prize Bond — Guess Paper and Winning Paper (deployable).
-// Express + SQLite. One shared DB: a user posts a paper, EVERY visitor sees it.
+// Express + Postgres (Supabase) on Vercel. One shared DB: a user posts a
+// paper, EVERY visitor sees it. Images are stored in the DB (no disk).
 require('dotenv').config();
 const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const helmet = require('helmet');
@@ -10,88 +10,12 @@ const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
 
-const { db, getAllSettings, getSetting, setSetting, getPublicSettings, waLink } = require('./lib/db');
-require('./lib/db');
-const SqliteSessionStore = require('./lib/sessionStore');
+const { db, pool, init, getAllSettings, getSetting, setSetting, getPublicSettings, waLink } = require('./lib/db');
+const PgSessionStore = require('./lib/sessionStore');
 
-// ---------- Thai Lottery + Record sections (runtime migration) ----------
-// Older databases only allow posts.section IN ('guess','win','vip'). Widen the
-// CHECK in place (data preserved) so Thai Lottery categories and Record papers
-// can be posted exactly like Prize Bond papers. Golden sections stay locked:
-// 'vip' (Prize Bond) and 'thai-vip' (Thai Lottery).
 const POST_SECTIONS = ['guess', 'win', 'vip', 'record', 'thai-guess', 'thai-win', 'thai-vip', 'thai-record'];
 const LOCKED_SECTIONS = ['vip', 'thai-vip'];
-(function migratePostSections() {
-  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='posts'").get();
-  if (!row || row.sql.includes('thai-guess')) return;
-  db.pragma('foreign_keys = OFF');
-  try {
-    db.exec(`
-      BEGIN;
-      ALTER TABLE posts RENAME TO posts_old;
-      CREATE TABLE posts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        section TEXT NOT NULL CHECK (section IN ('guess','win','vip','record','thai-guess','thai-win','thai-vip','thai-record')),
-        title TEXT NOT NULL,
-        numbers TEXT NOT NULL DEFAULT '',
-        detail TEXT NOT NULL DEFAULT '',
-        image_path TEXT,
-        author_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        author_name TEXT NOT NULL DEFAULT '',
-        pinned INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-      INSERT INTO posts (id, section, title, numbers, detail, image_path, author_id, author_name, pinned, created_at)
-        SELECT id, section, title, numbers, detail, image_path, author_id, author_name, pinned, created_at FROM posts_old;
-      DROP TABLE posts_old;
-      CREATE INDEX IF NOT EXISTS idx_posts_section ON posts(section, pinned DESC, created_at DESC);
-      COMMIT;
-    `);
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch (_) {}
-    throw e;
-  } finally {
-    db.pragma('foreign_keys = ON');
-  }
-})();
-
-// ---------- Co-Admin role (runtime migration) ----------
-// Roles: 'admin' (full system control), 'coadmin' (posts papers only —
-// VIP Golden, Guess, Winning and Record, Prize Bond + Thai), 'member'
-// (posts Guess/Winning/Record). Older databases only allow
-// users.role IN ('member','admin'); widen the CHECK in place (data
-// preserved) so the admin can promote a user to Co-Admin. Creating the
-// replacement table first keeps posts.author_id REFERENCES users(id)
-// pointing at the (new) users table by name.
 const ROLES = ['member', 'coadmin', 'admin'];
-(function migrateUserRoles() {
-  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
-  if (!row || row.sql.includes("'coadmin'")) return;
-  db.pragma('foreign_keys = OFF');
-  try {
-    db.exec(`
-      BEGIN;
-      CREATE TABLE users_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL UNIQUE,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member','coadmin','admin')),
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-      INSERT INTO users_new (id, name, email, password_hash, role, created_at)
-        SELECT id, name, email, password_hash, role, created_at FROM users;
-      DROP TABLE users;
-      ALTER TABLE users_new RENAME TO users;
-      COMMIT;
-    `);
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch (_) {}
-    throw e;
-  } finally {
-    db.pragma('foreign_keys = ON');
-  }
-})();
 
 // ---------- Latest / Previous draw boards (admin-editable, settings table) ----------
 // Seed values given by the owner (2026-12-19). Previous boards start blank
@@ -126,9 +50,7 @@ const BOARD_SEED = {
   board_previous_thai_first: '',
   board_previous_thai_second: '',
 };
-for (const [k, v] of Object.entries(BOARD_SEED)) {
-  if (!getSetting.get(k)) setSetting.run(k, v);
-}
+// Board defaults are seeded in lib/db.js (settings table).
 function getBoards() {
   const out = {};
   for (const b of ['latest_prize', 'previous_prize', 'latest_thai', 'previous_thai']) {
@@ -142,38 +64,47 @@ function getBoards() {
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3100;
-if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY) || 1);
+app.set('trust proxy', 1); // Vercel sits behind a proxy
 
 app.use(helmet({ contentSecurityPolicy: false }));
+app.use(async (req, res, next) => {
+  try { await init(); next(); }
+  catch (e) { console.error('[db init]', e.message); res.status(500).json({ ok: false, error: 'Database connection failed. Check DATABASE_URL in Vercel settings.' }); }
+});
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 app.use(session({
   name: 'npb.sid',
-  secret: process.env.SESSION_SECRET || 'dev-secret-change-me',
-  store: new SqliteSessionStore(),
+  secret: process.env.SESSION_SECRET || process.env.JWT_SECRET || 'npb-dev-secret-change-me',
+  store: new PgSessionStore(),
   resave: false,
   saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax', maxAge: 7 * 24 * 3600 * 1000, secure: process.env.COOKIE_SECURE === '1' },
+  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 24 * 3600 * 1000 },
 }));
 
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-fs.writeFileSync(path.join(UPLOADS_DIR, '.gitkeep'), '');
-app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+// Uploaded images live in Postgres (Vercel has no permanent disk) and are
+// served from /api/images/:id. Old /uploads/... paths simply 404.
+app.get('/api/images/:id', async (req, res) => {
+  const row = await db.prepare('SELECT mime, data FROM images WHERE id = ?').get(Number(req.params.id) || 0);
+  if (!row) return res.status(404).json({ ok: false, error: 'Image not found.' });
+  res.set('Content-Type', row.mime);
+  res.set('Cache-Control', 'public, max-age=604800, immutable');
+  res.send(Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data));
+});
 
 // ---------- helpers ----------
 const publicUser = (u) => u ? { id: u.id, name: u.name, email: u.email, role: u.role } : null;
-function me(req) {
+async function me(req) {
   if (!req.session.userId) return null;
-  return db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.session.userId) || null;
+  return (await db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.session.userId)) || null;
 }
-const needLogin = (req, res, next) => { if (!me(req)) return res.status(401).json({ ok: false, error: 'Please log in first.' }); next(); };
+const needLogin = async (req, res, next) => { const u = await me(req); if (!u) return res.status(401).json({ ok: false, error: 'Please log in first.' }); req.user = u; next(); };
 // Full system control is Admin-only: settings, draw boards, banner, VIP
 // code, users/roles, AdSense and draws management all sit behind needAdmin,
 // so a Co-Admin (or member/guest) gets 403 there. A Co-Admin's only extra
 // power over a member is posting/viewing GOLDEN papers (see below).
-const needAdmin = (req, res, next) => { const u = me(req); if (!u || u.role !== 'admin') return res.status(403).json({ ok: false, error: 'Only the admin can do this. Co-Admins can post papers, but system settings are Admin-only.' }); req.user = u; next(); };
+const needAdmin = async (req, res, next) => { const u = await me(req); if (!u || u.role !== 'admin') return res.status(403).json({ ok: false, error: 'Only the admin can do this. Co-Admins can post papers, but system settings are Admin-only.' }); req.user = u; next(); };
 const isAdminUser = (u) => !!(u && u.role === 'admin');
 const isCoAdminUser = (u) => !!(u && u.role === 'coadmin');
 // Co-Admins upload Golden papers, so like the admin they bypass the VIP
@@ -235,8 +166,14 @@ function vipExpiredMessage() {
   const wa = (getSetting.get('whatsapp_number') || {}).value || '03430391598';
   return `Your VIP code has expired — its draws are complete. Please contact Admin on WhatsApp (${wa}) for a new VIP code.`;
 }
+function fmtDate(v) {
+  // Frontend expects SQLite-style 'YYYY-MM-DD HH:MM:SS' (it appends 'Z').
+  if (!v) return v;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isNaN(d.getTime()) ? v : d.toISOString().slice(0, 19).replace('T', ' ');
+}
 function shapePost(row, user, unlocked) {
-  const out = { ...row, pinned: !!row.pinned };
+  const out = { ...row, pinned: !!row.pinned, created_at: fmtDate(row.created_at) };
   if (LOCKED_SECTIONS.includes(row.section) && !canSeeGolden(user) && !unlocked) { out.numbers = ''; out.image_path = null; out.locked = true; }
   return out;
 }
@@ -246,7 +183,7 @@ function adBannerUrl() {
   return (getSetting.get('advertisement_banner_url') || {}).value || '';
 }
 // Custom header (top) banner uploaded by the admin; empty = default
-// /assets/header-banner.jpg is shown. Stored under uploads/ like the ad banner.
+// /assets/header-banner.jpg is shown. Stored in the DB like the ad banner.
 function headerBannerUrl() {
   return (getSetting.get('header_banner_url') || {}).value || '';
 }
@@ -259,18 +196,20 @@ function publicSettingsPayload() {
     advertisement_banner_url: adBannerUrl(), header_banner_url: headerBannerUrl() };
 }
 function todayStr() { return new Date().toISOString().slice(0, 10); }
-function visitorStats() {
-  const total = db.prepare('SELECT COUNT(*) c FROM visits').get().c;
-  const unique = db.prepare('SELECT COUNT(DISTINCT visitor_id) c FROM visits').get().c;
-  const today = db.prepare('SELECT COUNT(*) c FROM visits WHERE day = ?').get(todayStr()).c;
-  const online = db.prepare('SELECT COUNT(*) c FROM visitor_presence WHERE last_seen > ?').get(Date.now() - 90 * 1000).c;
-  const last7 = db.prepare("SELECT day, COUNT(*) c FROM visits WHERE day >= date('now','-6 days') GROUP BY day ORDER BY day").all();
+async function visitorStats() {
+  const total = Number((await db.prepare('SELECT COUNT(*) c FROM visits').get()).c);
+  const unique = Number((await db.prepare('SELECT COUNT(DISTINCT visitor_id) c FROM visits').get()).c);
+  const today = Number((await db.prepare('SELECT COUNT(*) c FROM visits WHERE day = ?').get(todayStr())).c);
+  const online = Number((await db.prepare('SELECT COUNT(*) c FROM visitor_presence WHERE last_seen > ?').get(Date.now() - 90 * 1000)).c);
+  const since = new Date(Date.now() - 6 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const last7 = (await db.prepare('SELECT day, COUNT(*) c FROM visits WHERE day >= ? GROUP BY day ORDER BY day').all(since))
+    .map((r) => ({ day: r.day, c: Number(r.c) }));
   return { total_visits: total, unique_visitors: unique, today_visits: today, online_now: online, last_7_days: last7 };
 }
 
 // ---------- health / settings ----------
 app.get('/api/health', (req, res) => res.json({ ok: true }));
-app.get('/api/settings/public', (req, res) => {
+app.get('/api/settings/public', async (req, res) => {
   res.json({ ok: true, settings: publicSettingsPayload(), boards: getBoards() });
 });
 app.get('/api/boards', (req, res) => res.json({ ok: true, boards: getBoards() }));
@@ -291,7 +230,7 @@ function applyBoardUpdates(body) {
   if (newDraw) decrementVipDraw();
   return !!newDraw;
 }
-app.post('/api/admin/boards', needAdmin, (req, res) => {
+app.post('/api/admin/boards', needAdmin, async (req, res) => {
   const decremented = applyBoardUpdates(req.body || {});
   res.json({ ok: true, boards: getBoards(), vip_draw_decremented: decremented, ...vipState() });
 });
@@ -301,7 +240,7 @@ app.post('/api/admin/boards', needAdmin, (req, res) => {
 // sent to the browser; the check happens on the server. A correct unlock sets
 // a session flag, so the visitor stays unlocked for that session.
 app.get('/api/vip/status', (req, res) => res.json({ ok: true, ...vipState(), unlocked: vipUnlocked(req) }));
-app.post('/api/vip/unlock', (req, res) => {
+app.post('/api/vip/unlock', async (req, res) => {
   if (!vipPasswordSet()) return res.status(400).json({ ok: false, error: 'No VIP password has been set by the admin yet.' });
   const username = String(req.body.username || '').trim();
   const password = String(req.body.password || '');
@@ -319,8 +258,8 @@ app.post('/api/vip/unlock', (req, res) => {
   req.session.vipCodeVersion = vipCodeVersion();
   res.json({ ok: true, ...vipState(), unlocked: true });
 });
-app.post('/api/vip/lock', (req, res) => { req.session.vipUnlocked = false; req.session.vipCodeVersion = ''; res.json({ ok: true }); });
-app.post('/api/admin/vip-access', needAdmin, (req, res) => {
+app.post('/api/vip/lock', async (req, res) => { req.session.vipUnlocked = false; req.session.vipCodeVersion = ''; res.json({ ok: true }); });
+app.post('/api/admin/vip-access', needAdmin, async (req, res) => {
   const username = String(req.body.username || '').trim();
   const password = String(req.body.password || '');
   if (!password) {
@@ -350,23 +289,23 @@ app.post('/api/admin/vip-access', needAdmin, (req, res) => {
 });
 // Manual draw completion (Admin Panel "Draw complete" button): one draw
 // kam, never below 0. Admin-only — a Co-Admin/member gets 403.
-app.post('/api/admin/vip-access/draw-complete', needAdmin, (req, res) => {
+app.post('/api/admin/vip-access/draw-complete', needAdmin, async (req, res) => {
   if (!vipPasswordSet()) return res.status(400).json({ ok: false, error: 'No VIP code is set yet — set a VIP code first.' });
   decrementVipDraw();
   res.json({ ok: true, ...vipState() });
 });
 
 // ---------- visitor counter ----------
-app.post('/api/visits/track', (req, res) => {
+app.post('/api/visits/track', async (req, res) => {
   const vid = String(req.body.visitor_id || '').slice(0, 64) || crypto.randomUUID();
   const now = Date.now();
-  db.prepare('INSERT OR REPLACE INTO visitor_presence (visitor_id, last_seen) VALUES (?, ?)').run(vid, now);
+  await db.prepare('INSERT INTO visitor_presence (visitor_id, last_seen) VALUES (?, ?) ON CONFLICT (visitor_id) DO UPDATE SET last_seen = EXCLUDED.last_seen').run(vid, now);
   if (req.body.count === true) {
-    db.prepare('INSERT INTO visits (visitor_id, day) VALUES (?, ?)').run(vid, todayStr());
+    await db.prepare('INSERT INTO visits (visitor_id, day) VALUES (?, ?)').run(vid, todayStr());
   }
-  res.json({ ok: true, visitor_id: vid, stats: visitorStats() });
+  res.json({ ok: true, visitor_id: vid, stats: await visitorStats() });
 });
-app.get('/api/visits/stats', (req, res) => res.json({ ok: true, stats: visitorStats() }));
+app.get('/api/visits/stats', async (req, res) => res.json({ ok: true, stats: await visitorStats() }));
 
 // ---------- auth ----------
 // Owner admin Gmail login: this email is reserved for the admin. The first
@@ -375,37 +314,37 @@ app.get('/api/visits/stats', (req, res) => res.json({ ok: true, stats: visitorSt
 // can register with this email, and the password can only be changed from
 // inside the Admin Panel (needAdmin).
 const ADMIN_EMAIL = 'skartpalo@gmail.com';
-const adminEmailUser = () => db.prepare('SELECT * FROM users WHERE email = ?').get(ADMIN_EMAIL);
-const adminEmailPasswordSet = () => { const u = adminEmailUser(); return !!(u && u.role === 'admin' && u.password_hash && u.password_hash !== '__admin_email_unset__'); };
-function upsertAdminEmailUser(password) {
+const adminEmailUser = async () => await db.prepare('SELECT * FROM users WHERE email = ?').get(ADMIN_EMAIL);
+const adminEmailPasswordSet = async () => { const u = await adminEmailUser(); return !!(u && u.role === 'admin' && u.password_hash && u.password_hash !== '__admin_email_unset__'); };
+async function upsertAdminEmailUser(password) {
   const hash = bcrypt.hashSync(password, 12);
-  const existing = adminEmailUser();
+  const existing = await adminEmailUser();
   if (existing) {
-    db.prepare("UPDATE users SET name = 'Admin', password_hash = ?, role = 'admin' WHERE id = ?").run(hash, existing.id);
-    return db.prepare('SELECT * FROM users WHERE id = ?').get(existing.id);
+    await db.prepare("UPDATE users SET name = 'Admin', password_hash = ?, role = 'admin' WHERE id = ?").run(hash, existing.id);
+    return await db.prepare('SELECT * FROM users WHERE id = ?').get(existing.id);
   }
-  const info = db.prepare("INSERT INTO users (name, email, password_hash, role) VALUES ('Admin', ?, ?, 'admin')").run(ADMIN_EMAIL, hash);
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
+  const info = await db.prepare("INSERT INTO users (name, email, password_hash, role) VALUES ('Admin', ?, ?, 'admin')").run(ADMIN_EMAIL, hash);
+  return await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
 }
 // First-time setup only: once the admin password is set this is closed.
-app.post('/api/auth/admin-email/setup', (req, res) => {
+app.post('/api/auth/admin-email/setup', async (req, res) => {
   const email = String(req.body.email || ADMIN_EMAIL).trim().toLowerCase();
   const password = String(req.body.password || '');
   if (email !== ADMIN_EMAIL) return res.status(400).json({ ok: false, error: 'This setup is only for the admin Gmail.' });
-  if (adminEmailPasswordSet()) return res.status(403).json({ ok: false, error: 'Admin password is already set. Please login with your password.' });
+  if (await adminEmailPasswordSet()) return res.status(403).json({ ok: false, error: 'Admin password is already set. Please login with your password.' });
   if (password.length < 4) return res.status(400).json({ ok: false, error: 'Please set an admin password of at least 4 characters.' });
-  const u = upsertAdminEmailUser(password);
+  const u = await upsertAdminEmailUser(password);
   req.session.userId = u.id;
   res.json({ ok: true, user: publicUser(u), admin_password_set: true });
 });
 // Change the admin Gmail password — Admin Panel only (member/co-admin: 403).
-app.post('/api/admin/admin-email/password', needAdmin, (req, res) => {
+app.post('/api/admin/admin-email/password', needAdmin, async (req, res) => {
   const password = String(req.body.password || req.body.new_password || '');
   if (password.length < 4) return res.status(400).json({ ok: false, error: 'Please enter a new admin password of at least 4 characters.' });
-  upsertAdminEmailUser(password);
+  await upsertAdminEmailUser(password);
   res.json({ ok: true, admin_email: ADMIN_EMAIL });
 });
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   // Login row sends User/Mobile as `identifier`: an email is used as-is, a
   // mobile number / username becomes the account name with an internal
   // placeholder email (never shown), so Sign In works with mobile + password.
@@ -422,68 +361,69 @@ app.post('/api/auth/register', (req, res) => {
   const password = String(req.body.password || '');
   if (!name || !email.includes('@') || password.length < 4) return res.status(400).json({ ok: false, error: 'Please provide a name or mobile number and a password of at least 4 characters.' });
   if (email === ADMIN_EMAIL) return res.status(400).json({ ok: false, error: 'This Gmail is reserved for the admin. Please use the Login button.' });
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) return res.status(400).json({ ok: false, error: 'An account with this email already exists. Please log in.' });
-  const isFirst = db.prepare('SELECT COUNT(*) c FROM users').get().c === 0;
+  if (await db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) return res.status(400).json({ ok: false, error: 'An account with this email already exists. Please log in.' });
+  const isFirst = await db.prepare('SELECT COUNT(*) c FROM users').get().c === 0;
   const hash = bcrypt.hashSync(password, 12);
-  const info = db.prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)').run(name, email, hash, isFirst ? 'admin' : 'member');
+  const info = await db.prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)').run(name, email, hash, isFirst ? 'admin' : 'member');
   req.session.userId = info.lastInsertRowid;
-  res.json({ ok: true, user: publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid)), first_admin: isFirst });
+  res.json({ ok: true, user: publicUser(await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid)), first_admin: isFirst });
 });
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   // User/Mobile row: accept email, username, or mobile number as identifier.
   const identifier = String(req.body.identifier || req.body.mobile || req.body.email || '').trim();
   const email = identifier.toLowerCase();
   const mobileEmail = identifier.replace(/[^a-z0-9]/gi, '').toLowerCase() + '@nationalprizebond.local';
   const password = String(req.body.password || '');
   if (email === ADMIN_EMAIL) {
-    if (!adminEmailPasswordSet()) return res.status(409).json({ ok: false, need_admin_password_setup: true, error: 'Set your admin password first.' });
-    const admin = adminEmailUser();
+    if (!await adminEmailPasswordSet()) return res.status(409).json({ ok: false, need_admin_password_setup: true, error: 'Set your admin password first.' });
+    const admin = await adminEmailUser();
     if (!bcrypt.compareSync(password, admin.password_hash)) return res.status(401).json({ ok: false, error: 'Admin Gmail or password is incorrect.' });
     req.session.userId = admin.id;
     return res.json({ ok: true, user: publicUser(admin) });
   }
-  const u = db.prepare('SELECT * FROM users WHERE email = ? OR email = ? OR lower(name) = ?').get(email, mobileEmail, email);
+  const u = await db.prepare('SELECT * FROM users WHERE email = ? OR email = ? OR lower(name) = ?').get(email, mobileEmail, email);
   if (!u || !bcrypt.compareSync(password, u.password_hash)) return res.status(401).json({ ok: false, error: 'User/Mobile or password is incorrect.' });
   req.session.userId = u.id;
   res.json({ ok: true, user: publicUser(u) });
 });
-app.post('/api/auth/logout', (req, res) => { req.session.destroy(() => res.json({ ok: true })); });
-app.get('/api/auth/me', (req, res) => res.json({ ok: true, user: publicUser(me(req)) }));
+app.post('/api/auth/logout', async (req, res) => { req.session.destroy(() => res.json({ ok: true })); });
+app.get('/api/auth/me', async (req, res) => res.json({ ok: true, user: publicUser(await me(req)) }));
 
 // ---------- posts ----------
-app.get('/api/posts', (req, res) => {
-  deleteOldPosts();
-  const user = me(req);
+app.get('/api/posts', async (req, res) => {
+  await deleteOldPosts();
+  const user = await me(req);
   const section = String(req.query.section || '');
   const rows = section
-    ? db.prepare('SELECT * FROM posts WHERE section = ? ORDER BY pinned DESC, created_at DESC, id DESC').all(section)
-    : db.prepare('SELECT * FROM posts ORDER BY pinned DESC, created_at DESC, id DESC').all();
+    ? await db.prepare('SELECT * FROM posts WHERE section = ? ORDER BY pinned DESC, created_at DESC, id DESC').all(section)
+    : await db.prepare('SELECT * FROM posts ORDER BY pinned DESC, created_at DESC, id DESC').all();
   res.json({ ok: true, posts: rows.map((r) => shapePost(r, user, vipUnlocked(req))) });
 });
-app.get('/api/posts/:id', (req, res) => {
-  deleteOldPosts();
-  const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
+app.get('/api/posts/:id', async (req, res) => {
+  await deleteOldPosts();
+  const row = await db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Paper not found.' });
-  res.json({ ok: true, post: shapePost(row, me(req), vipUnlocked(req)) });
+  res.json({ ok: true, post: shapePost(row, await me(req), vipUnlocked(req)) });
 });
 
 const upload = multer({
-  dest: UPLOADS_DIR,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     const ok = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.mimetype);
     cb(ok ? null : new Error('Only JPG, PNG, WebP or GIF images (up to 8MB) are allowed.'), ok);
   },
 });
-function saveImage(req) {
+async function saveImage(req) {
   if (!req.file) return null;
-  const ext = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[req.file.mimetype] || '.jpg';
-  const name = req.file.filename + ext;
-  fs.renameSync(req.file.path, path.join(UPLOADS_DIR, name));
-  return '/uploads/' + name;
+  const info = await db.prepare('INSERT INTO images (mime, data) VALUES (?, ?)').run(req.file.mimetype, req.file.buffer);
+  return '/api/images/' + info.lastInsertRowid;
 }
-function deleteImage(p) { if (p) { try { fs.unlinkSync(path.join(__dirname, p.replace(/^\//, ''))); } catch (_) {} } }
-function discardUpload(req) { if (req.file) { try { fs.unlinkSync(req.file.path); } catch (_) {} } }
+async function deleteImage(p) {
+  const m = String(p || '').match(/^\/api\/images\/(\d+)$/);
+  if (m) { try { await db.prepare('DELETE FROM images WHERE id = ?').run(Number(m[1])); } catch (_) {} }
+}
+function discardUpload(req) { /* memory storage: nothing on disk to discard */ }
 
 // ---------- auto-delete for old papers ----------
 // Every paper is SAVED in the server database (including image/GIF).
@@ -491,17 +431,18 @@ function discardUpload(req) { if (req.file) { try { fs.unlinkSync(req.file.path)
 // Cleanup runs on server start, every 24 hours, and when the papers list is
 // fetched, so old papers are never shown. The admin can also delete any paper
 // at any time (DELETE /api/posts/:id, admin or author).
-function deleteOldPosts() {
-  const rows = db.prepare("SELECT id, image_path FROM posts WHERE created_at < datetime('now','-30 days')").all();
-  for (const r of rows) { deleteImage(r.image_path); db.prepare('DELETE FROM posts WHERE id = ?').run(r.id); }
+async function deleteOldPosts() {
+  const cutoff = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  const rows = await db.prepare('SELECT id, image_path FROM posts WHERE created_at < ?').all(cutoff);
+  for (const r of rows) { await deleteImage(r.image_path); await db.prepare('DELETE FROM posts WHERE id = ?').run(r.id); }
   if (rows.length) console.log(`[cleanup] Deleted ${rows.length} old papers.`);
   return rows.length;
 }
-deleteOldPosts();
-setInterval(deleteOldPosts, 24 * 3600 * 1000).unref();
+// Serverless: no background timer — cleanup runs when the papers list is
+// fetched and from the Admin Panel cleanup button.
 
-app.post('/api/posts', needLogin, upload.single('image'), (req, res) => {
-  const user = me(req);
+app.post('/api/posts', needLogin, upload.single('image'), async (req, res) => {
+  const user = await me(req);
   const section = String(req.body.section || '');
   const title = String(req.body.title || '').trim();
   const numbers = String(req.body.numbers || '').trim();
@@ -512,73 +453,73 @@ app.post('/api/posts', needLogin, upload.single('image'), (req, res) => {
   // Co-Admin posts in all eight sections; a member is 403 on Golden only.
   if (LOCKED_SECTIONS.includes(section) && !canPostGolden(user)) { discardUpload(req); return res.status(403).json({ ok: false, error: 'The GOLDEN PAPER section is locked — VIP 6 DRAW PAPER FEES 3000, Final Short Fees 3000. Only the Admin and Co-Admin can post there.' }); }
   if (!title) { discardUpload(req); return res.status(400).json({ ok: false, error: 'A title is required.' }); }
-  const image_path = saveImage(req);
-  const info = db.prepare('INSERT INTO posts (section, title, numbers, detail, image_path, author_id, author_name) VALUES (?,?,?,?,?,?,?)')
+  const image_path = await saveImage(req);
+  const info = await db.prepare('INSERT INTO posts (section, title, numbers, detail, image_path, author_id, author_name) VALUES (?,?,?,?,?,?,?)')
     .run(section, title, numbers, detail, image_path, user.id, user.name);
-  res.json({ ok: true, post: shapePost(db.prepare('SELECT * FROM posts WHERE id = ?').get(info.lastInsertRowid), user, vipUnlocked(req)) });
+  res.json({ ok: true, post: shapePost(await db.prepare('SELECT * FROM posts WHERE id = ?').get(info.lastInsertRowid), user, vipUnlocked(req)) });
 });
 
-app.put('/api/posts/:id', needLogin, upload.single('image'), (req, res) => {
-  const user = me(req);
-  const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
+app.put('/api/posts/:id', needLogin, upload.single('image'), async (req, res) => {
+  const user = await me(req);
+  const row = await db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Paper not found.' });
   if (user.role !== 'admin' && row.author_id !== user.id) return res.status(403).json({ ok: false, error: 'You cannot edit this post.' });
   if (LOCKED_SECTIONS.includes(row.section) && !canPostGolden(user)) { discardUpload(req); return res.status(403).json({ ok: false, error: 'Only the Admin and Co-Admin can edit GOLDEN PAPER posts.' }); }
   let image_path = row.image_path;
-  if (req.body.clearImage === '1' || req.body.clearImage === 'true') { deleteImage(image_path); image_path = null; }
-  const ni = saveImage(req);
-  if (ni) { deleteImage(image_path); image_path = ni; }
-  db.prepare('UPDATE posts SET title=?, numbers=?, detail=?, image_path=? WHERE id=?').run(
+  if (req.body.clearImage === '1' || req.body.clearImage === 'true') { await deleteImage(image_path); image_path = null; }
+  const ni = await saveImage(req);
+  if (ni) { await deleteImage(image_path); image_path = ni; }
+  await db.prepare('UPDATE posts SET title=?, numbers=?, detail=?, image_path=? WHERE id=?').run(
     String(req.body.title || row.title).trim(), String(req.body.numbers ?? row.numbers).trim(),
     String(req.body.detail ?? row.detail).trim(), image_path, row.id);
-  res.json({ ok: true, post: shapePost(db.prepare('SELECT * FROM posts WHERE id = ?').get(row.id), user, vipUnlocked(req)) });
+  res.json({ ok: true, post: shapePost(await db.prepare('SELECT * FROM posts WHERE id = ?').get(row.id), user, vipUnlocked(req)) });
 });
 // Delete only the image from a post; the post itself stays.
 // Admin can do this for any post; a Co-Admin/member only for their own post.
-app.delete('/api/posts/:id/image', needLogin, (req, res) => {
-  const user = me(req);
-  const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
+app.delete('/api/posts/:id/image', needLogin, async (req, res) => {
+  const user = await me(req);
+  const row = await db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Paper not found.' });
   if (user.role !== 'admin' && row.author_id !== user.id) return res.status(403).json({ ok: false, error: 'You cannot delete the image from this post.' });
-  deleteImage(row.image_path);
-  db.prepare('UPDATE posts SET image_path = NULL WHERE id = ?').run(row.id);
-  res.json({ ok: true, post: shapePost(db.prepare('SELECT * FROM posts WHERE id = ?').get(row.id), user, vipUnlocked(req)) });
+  await deleteImage(row.image_path);
+  await db.prepare('UPDATE posts SET image_path = NULL WHERE id = ?').run(row.id);
+  res.json({ ok: true, post: shapePost(await db.prepare('SELECT * FROM posts WHERE id = ?').get(row.id), user, vipUnlocked(req)) });
 });
-app.delete('/api/posts/:id', needLogin, (req, res) => {
-  const user = me(req);
-  const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
+app.delete('/api/posts/:id', needLogin, async (req, res) => {
+  const user = await me(req);
+  const row = await db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Paper not found.' });
   if (user.role !== 'admin' && row.author_id !== user.id) return res.status(403).json({ ok: false, error: 'You cannot delete this post.' });
-  deleteImage(row.image_path);
-  db.prepare('DELETE FROM posts WHERE id = ?').run(row.id);
+  await deleteImage(row.image_path);
+  await db.prepare('DELETE FROM posts WHERE id = ?').run(row.id);
   res.json({ ok: true });
 });
-app.post('/api/posts/:id/pin', needAdmin, (req, res) => {
-  const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
+app.post('/api/posts/:id/pin', needAdmin, async (req, res) => {
+  const row = await db.prepare('SELECT * FROM posts WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Paper not found.' });
-  db.prepare('UPDATE posts SET pinned = ? WHERE id = ?').run(row.pinned ? 0 : 1, row.id);
+  await db.prepare('UPDATE posts SET pinned = ? WHERE id = ?').run(row.pinned ? 0 : 1, row.id);
   res.json({ ok: true, pinned: !row.pinned });
 });
 
 // ---------- admin ----------
-app.get('/api/admin/users', needAdmin, (req, res) => {
-  res.json({ ok: true, users: db.prepare('SELECT id, name, email, role, created_at FROM users ORDER BY created_at').all() });
+app.get('/api/admin/users', needAdmin, async (req, res) => {
+  res.json({ ok: true, users: (await db.prepare('SELECT id, name, email, role, created_at FROM users ORDER BY created_at').all()).map((u) => ({ ...u, created_at: fmtDate(u.created_at) })) });
 });
 // Admin-only: promote/demote any user between member / coadmin / admin.
 // A Co-Admin cannot reach this (needAdmin -> 403), so Co-Admins cannot
 // promote themselves or anyone else. The admin cannot change their own
 // role here, so the site can never be left without its admin by accident.
-app.post('/api/admin/users/:id/role', needAdmin, (req, res) => {
+app.post('/api/admin/users/:id/role', needAdmin, async (req, res) => {
   const role = String(req.body.role || '');
   if (!ROLES.includes(role)) return res.status(400).json({ ok: false, error: 'Invalid role. Use member, coadmin or admin.' });
-  const target = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.params.id);
+  const target = await db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.params.id);
   if (!target) return res.status(404).json({ ok: false, error: 'User not found.' });
   if (target.id === req.user.id) return res.status(400).json({ ok: false, error: 'You cannot change your own role.' });
   if (target.email === ADMIN_EMAIL) return res.status(400).json({ ok: false, error: 'The admin Gmail account always stays ADMIN.' });
-  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
-  res.json({ ok: true, user: db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(target.id) });
+  await db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
+  res.json({ ok: true, user: await db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(target.id) });
 });
-app.post('/api/admin/settings', needAdmin, (req, res) => {
+app.post('/api/admin/settings', needAdmin, async (req, res) => {
   const allowed = ['mobile_number', 'whatsapp_number', 'coadmin_whatsapp_number', 'announcement', 'vip_note',
     'announcement_ticker', 'upcoming_draw_name', 'upcoming_draw_at',
     'ads_enabled', 'adsense_publisher_id', 'ad_slot_header', 'ad_slot_infeed', 'ad_slot_footer', ...BOARD_KEYS];
@@ -613,18 +554,18 @@ app.post('/api/admin/settings', needAdmin, (req, res) => {
   const decremented = applyBoardUpdates(req.body || {});
   res.json({ ok: true, settings: publicSettingsPayload(), vip_draw_decremented: decremented, ...vipState() });
 });
-app.get('/api/admin/stats', needAdmin, (req, res) => {
+app.get('/api/admin/stats', needAdmin, async (req, res) => {
   const all = getAllSettings();
   delete all.vip_password_hash; // the hash is never sent to the browser, not even to the admin
-  res.json({ ok: true, stats: visitorStats(), settings: { ...all, vip_password_set: vipPasswordSet(),
+  res.json({ ok: true, stats: await visitorStats(), settings: { ...all, vip_password_set: vipPasswordSet(),
     vip_draws_remaining: vipDrawsRemaining(), vip_draws_total: vipDrawsTotal(), vip_expired: vipExpired() } });
 });
 // The admin can also run the cleanup manually (in addition to deleting papers).
-app.post('/api/admin/cleanup', needAdmin, (req, res) => res.json({ ok: true, deleted: deleteOldPosts() }));
+app.post('/api/admin/cleanup', needAdmin, async (req, res) => res.json({ ok: true, deleted: await deleteOldPosts() }));
 
 // ---------- advertisement banner (admin only) ----------
-// The admin uploads one banner image; it is stored under uploads/ (served at
-// /uploads/...) and its path is saved in settings as advertisement_banner_url,
+// The admin uploads one banner image; it is stored in the DB (served at
+// /api/images/...) and its path is saved in settings as advertisement_banner_url,
 // which /api/settings/public exposes so every visitor sees it in the
 // Advertisement sections. Removing it clears the setting and deletes the file,
 // so the "Advertisement" placeholder shows again. needAdmin runs BEFORE the
@@ -636,17 +577,17 @@ function uploadBannerImage(req, res, next) {
     next();
   });
 }
-app.post('/api/admin/advertisement-banner', needAdmin, uploadBannerImage, (req, res) => {
+app.post('/api/admin/advertisement-banner', needAdmin, uploadBannerImage, async (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, error: 'Please choose a banner image first.' });
   const old = adBannerUrl();
-  const bannerPath = saveImage(req);
-  if (old && old !== bannerPath && old.startsWith('/uploads/')) deleteImage(old);
+  const bannerPath = await saveImage(req);
+  if (old && old !== bannerPath && old.startsWith('/api/images/')) await deleteImage(old);
   setSetting.run('advertisement_banner_url', bannerPath);
   res.json({ ok: true, advertisement_banner_url: bannerPath });
 });
-function removeAdBanner(req, res) {
+async function removeAdBanner(req, res) {
   const old = adBannerUrl();
-  if (old && old.startsWith('/uploads/')) deleteImage(old);
+  if (old && old.startsWith('/api/images/')) await deleteImage(old);
   setSetting.run('advertisement_banner_url', '');
   res.json({ ok: true, advertisement_banner_url: '' });
 }
@@ -658,19 +599,19 @@ app.post('/api/admin/advertisement-banner/remove', needAdmin, removeAdBanner);
 // middleware, so a Co-Admin/member/guest gets 403 before any file is saved.
 // The uploaded image replaces /assets/header-banner.jpg in the page header;
 // removing it resets to that default. The default file is never deleted
-// (only /uploads/ paths are unlinked). Note: numbers baked into a banner
+// (only /api/images/ paths are deleted). Note: numbers baked into a banner
 // IMAGE do not change when the WhatsApp number settings change.
-app.post('/api/admin/header-banner', needAdmin, uploadBannerImage, (req, res) => {
+app.post('/api/admin/header-banner', needAdmin, uploadBannerImage, async (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, error: 'Please choose a header banner image first.' });
   const old = headerBannerUrl();
-  const bannerPath = saveImage(req);
-  if (old && old !== bannerPath && old.startsWith('/uploads/')) deleteImage(old);
+  const bannerPath = await saveImage(req);
+  if (old && old !== bannerPath && old.startsWith('/api/images/')) await deleteImage(old);
   setSetting.run('header_banner_url', bannerPath);
   res.json({ ok: true, header_banner_url: bannerPath });
 });
-function removeHeaderBanner(req, res) {
+async function removeHeaderBanner(req, res) {
   const old = headerBannerUrl();
-  if (old && old.startsWith('/uploads/')) deleteImage(old);
+  if (old && old.startsWith('/api/images/')) await deleteImage(old);
   setSetting.run('header_banner_url', '');
   res.json({ ok: true, header_banner_url: '' });
 }
@@ -687,8 +628,8 @@ function parseNumList(v) {
   return String(v || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean)
     .filter((x, i, a) => a.indexOf(x) === i);
 }
-function drawSummary(row) {
-  const counts = db.prepare("SELECT prize, COUNT(*) c FROM draw_numbers WHERE draw_id = ? GROUP BY prize").all(row.id);
+async function drawSummary(row) {
+  const counts = await db.prepare("SELECT prize, COUNT(*) c FROM draw_numbers WHERE draw_id = ? GROUP BY prize").all(row.id);
   const byPrize = Object.fromEntries(counts.map((c) => [c.prize, c.c]));
   return {
     id: row.id, denomination: row.denomination, draw_number: row.draw_number,
@@ -697,41 +638,41 @@ function drawSummary(row) {
     first_count: byPrize.first || 0, second_count: byPrize.second || 0, third_count: byPrize.third || 0,
   };
 }
-function drawFull(row) {
-  const nums = db.prepare('SELECT prize, number, amount FROM draw_numbers WHERE draw_id = ? ORDER BY prize, number').all(row.id);
-  return { ...drawSummary(row),
+async function drawFull(row) {
+  const nums = await db.prepare('SELECT prize, number, amount FROM draw_numbers WHERE draw_id = ? ORDER BY prize, number').all(row.id);
+  return { ...await drawSummary(row),
     first_numbers: nums.filter((n) => n.prize === 'first').map((n) => n.number),
     second_numbers: nums.filter((n) => n.prize === 'second').map((n) => n.number),
     third_numbers: nums.filter((n) => n.prize === 'third').map((n) => n.number),
   };
 }
-app.get('/api/draws', (req, res) => {
+app.get('/api/draws', async (req, res) => {
   const denom = Number(req.query.denomination || 0);
   const rows = denom && DENOMS.includes(denom)
-    ? db.prepare('SELECT * FROM draws WHERE denomination = ? ORDER BY draw_number DESC').all(denom)
-    : db.prepare('SELECT * FROM draws ORDER BY denomination, draw_number DESC').all();
-  res.json({ ok: true, draws: rows.map(drawSummary) });
+    ? await db.prepare('SELECT * FROM draws WHERE denomination = ? ORDER BY draw_number DESC').all(denom)
+    : await db.prepare('SELECT * FROM draws ORDER BY denomination, draw_number DESC').all();
+  res.json({ ok: true, draws: await Promise.all(rows.map((r) => drawSummary(r))) });
 });
-app.get('/api/draws/:id', (req, res) => {
-  const row = db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
+app.get('/api/draws/:id', async (req, res) => {
+  const row = await db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Draw not found.' });
   // Public view: first/second numbers visible, 3rd-prize list count only (list is huge).
-  const out = drawFull(row); delete out.third_numbers;
+  const out = await drawFull(row); delete out.third_numbers;
   res.json({ ok: true, draw: out });
 });
-app.post('/api/draws/check', (req, res) => {
+app.post('/api/draws/check', async (req, res) => {
   const denom = Number(req.body.denomination || 0);
   const drawId = Number(req.body.draw_id || 0);
   const number = String(req.body.number || '').trim();
   if (!DENOMS.includes(denom)) return res.status(400).json({ ok: false, error: 'Please select a denomination.' });
   if (!drawId) return res.status(400).json({ ok: false, error: 'Please select a draw.' });
   if (!isSixDigit(number)) return res.status(400).json({ ok: false, error: 'The bond number must be 6 digits — include leading zeros, e.g. 004521.' });
-  const draw = db.prepare('SELECT * FROM draws WHERE id = ? AND denomination = ?').get(drawId, denom);
+  const draw = await db.prepare('SELECT * FROM draws WHERE id = ? AND denomination = ?').get(drawId, denom);
   if (!draw) return res.status(404).json({ ok: false, error: 'Draw not found.' });
-  const hit = db.prepare('SELECT prize, amount FROM draw_numbers WHERE draw_id = ? AND number = ?').get(draw.id, number);
+  const hit = await db.prepare('SELECT prize, amount FROM draw_numbers WHERE draw_id = ? AND number = ?').get(draw.id, number);
   const prizeName = hit ? (hit.prize === 'first' ? '1st Prize' : hit.prize === 'second' ? '2nd Prize' : '3rd Prize') : null;
   res.json({ ok: true, won: !!hit, prize: prizeName, amount: hit ? hit.amount : 0, number,
-    draw: drawSummary(draw) });
+    draw: await drawSummary(draw) });
 });
 function validateDrawBody(req, res) {
   const denom = Number(req.body.denomination || 0);
@@ -753,53 +694,53 @@ function validateDrawBody(req, res) {
   if (third_numbers.some((n) => !isSixDigit(n))) return { error: 'Every number in the 3rd prize list must be 6 digits.' };
   return { denom, draw_number, draw_date, city, first_numbers, second_numbers, third_numbers, first_amount, second_amount, third_amount };
 }
-function saveDrawNumbers(drawId, v) {
-  const ins = db.prepare('INSERT INTO draw_numbers (draw_id, prize, number, amount) VALUES (?, ?, ?, ?)');
+async function saveDrawNumbers(drawId, v) {
+  const ins = await db.prepare('INSERT INTO draw_numbers (draw_id, prize, number, amount) VALUES (?, ?, ?, ?)');
   ins.run(drawId, 'first', v.first_numbers[0], v.first_amount);
   for (const n of v.second_numbers) ins.run(drawId, 'second', n, v.second_amount);
   for (const n of v.third_numbers) ins.run(drawId, 'third', n, v.third_amount);
 }
-app.get('/api/admin/draws', needAdmin, (req, res) => {
-  const rows = db.prepare('SELECT * FROM draws ORDER BY denomination, draw_number DESC').all();
-  res.json({ ok: true, draws: rows.map(drawFull) });
+app.get('/api/admin/draws', needAdmin, async (req, res) => {
+  const rows = await db.prepare('SELECT * FROM draws ORDER BY denomination, draw_number DESC').all();
+  res.json({ ok: true, draws: await Promise.all(rows.map((r) => drawFull(r))) });
 });
-app.post('/api/admin/draws', needAdmin, (req, res) => {
+app.post('/api/admin/draws', needAdmin, async (req, res) => {
   const v = validateDrawBody(req, res);
   if (v.error) return res.status(400).json({ ok: false, error: v.error });
   try {
-    const info = db.prepare('INSERT INTO draws (denomination, draw_number, draw_date, city, first_amount, second_amount, third_amount) VALUES (?,?,?,?,?,?,?)')
+    const info = await db.prepare('INSERT INTO draws (denomination, draw_number, draw_date, city, first_amount, second_amount, third_amount) VALUES (?,?,?,?,?,?,?)')
       .run(v.denom, v.draw_number, v.draw_date, v.city, v.first_amount, v.second_amount, v.third_amount);
-    saveDrawNumbers(info.lastInsertRowid, v);
-    res.json({ ok: true, draw: drawFull(db.prepare('SELECT * FROM draws WHERE id = ?').get(info.lastInsertRowid)) });
+    await saveDrawNumbers(info.lastInsertRowid, v);
+    res.json({ ok: true, draw: drawFull(await db.prepare('SELECT * FROM draws WHERE id = ?').get(info.lastInsertRowid)) });
   } catch (e) {
     return res.status(400).json({ ok: false, error: 'This draw number already exists for this denomination — please edit it.' });
   }
 });
-app.put('/api/admin/draws/:id', needAdmin, (req, res) => {
-  const row = db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
+app.put('/api/admin/draws/:id', needAdmin, async (req, res) => {
+  const row = await db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Draw not found.' });
   const v = validateDrawBody(req, res);
   if (v.error) return res.status(400).json({ ok: false, error: v.error });
   try {
-    db.prepare('UPDATE draws SET denomination=?, draw_number=?, draw_date=?, city=?, first_amount=?, second_amount=?, third_amount=? WHERE id=?')
+    await db.prepare('UPDATE draws SET denomination=?, draw_number=?, draw_date=?, city=?, first_amount=?, second_amount=?, third_amount=? WHERE id=?')
       .run(v.denom, v.draw_number, v.draw_date, v.city, v.first_amount, v.second_amount, v.third_amount, row.id);
-    db.prepare('DELETE FROM draw_numbers WHERE draw_id = ?').run(row.id);
-    saveDrawNumbers(row.id, v);
-    res.json({ ok: true, draw: drawFull(db.prepare('SELECT * FROM draws WHERE id = ?').get(row.id)) });
+    await db.prepare('DELETE FROM draw_numbers WHERE draw_id = ?').run(row.id);
+    await saveDrawNumbers(row.id, v);
+    res.json({ ok: true, draw: drawFull(await db.prepare('SELECT * FROM draws WHERE id = ?').get(row.id)) });
   } catch (e) {
     return res.status(400).json({ ok: false, error: 'This draw number already exists for this denomination.' });
   }
 });
-app.delete('/api/admin/draws/:id', needAdmin, (req, res) => {
-  const row = db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
+app.delete('/api/admin/draws/:id', needAdmin, async (req, res) => {
+  const row = await db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ ok: false, error: 'Draw not found.' });
-  db.prepare('DELETE FROM draws WHERE id = ?').run(row.id);
+  await db.prepare('DELETE FROM draws WHERE id = ?').run(row.id);
   res.json({ ok: true });
 });
 
 // ---------- ads.txt (Google AdSense) ----------
 // The Publisher ID comes from the Admin Panel; before that, a placeholder is served.
-app.get('/ads.txt', (req, res) => {
+app.get('/ads.txt', async (req, res) => {
   const s = getAllSettings();
   const pub = String(s.adsense_publisher_id || '').trim();
   res.type('text/plain');
@@ -808,7 +749,7 @@ app.get('/ads.txt', (req, res) => {
 });
 
 // ---------- sitemap.xml (SEO) ----------
-app.get('/sitemap.xml', (req, res) => {
+app.get('/sitemap.xml', async (req, res) => {
   const base = (process.env.SITE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
   const pages = ['', 'results', 'about', 'contact', 'privacy'];
   const urls = pages.map((p) => `  <url><loc>${base}/${p}</loc><changefreq>daily</changefreq><priority>${p === '' ? '1.0' : '0.8'}</priority></url>`).join('\n');
@@ -819,7 +760,7 @@ app.get('/sitemap.xml', (req, res) => {
 // ---------- frontend ----------
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: '1h' }));
 app.get('*', (req, res, next) => {
-  if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) return next();
+  if (req.path.startsWith('/api/') || req.path.startsWith('/api/images/')) return next();
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 app.use((req, res) => res.status(404).json({ ok: false, error: 'Not found.' }));
@@ -829,4 +770,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ ok: false, error: err.message || 'Something went wrong.' });
 });
 
-app.listen(PORT, () => console.log(`[national-prize-bond] listening on http://localhost:${PORT}`));
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`[national-prize-bond] listening on http://localhost:${PORT}`));
+}
+module.exports = app;
